@@ -83,8 +83,9 @@ jobs:
             exit 1
           fi
           BUILD_NUMBER=$((LATEST_PRIVATE_RUN + GITHUB_RUN_NUMBER))
-          BASE_MAJOR="${BASH_REMATCH[1]}"
-          BASE_MINOR="${BASH_REMATCH[2]}"
+          BASE_MAJOR="${BASE_VERSION%%.*}"
+          BASE_REST="${BASE_VERSION#*.}"
+          BASE_MINOR="${BASE_REST%%.*}"
           APP_VERSION="${BASE_MAJOR}.${BASE_MINOR}.${BUILD_NUMBER}"
           APP_RELEASE_TAG="v${APP_VERSION}-build${BUILD_NUMBER}"
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
