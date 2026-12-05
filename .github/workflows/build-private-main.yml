@@ -319,19 +319,6 @@ jobs:
           echo "Verified upgrade-compatible signing certificate: $SIGNER_SHA256"
           cp "$APK" ../../Smart-Salary.apk
 
-      - name: Create private source handover ZIP
-        run: git archive --format=zip --output=Smart-Salary-Source.zip HEAD
-
-      - name: Publish source ZIP to the private canonical repository
-        uses: softprops/action-gh-release@v2
-        with:
-          repository: ronykhan0914/smart-salary-app
-          token: ${{ secrets.SOURCE_REPO_TOKEN }}
-          tag_name: ${{ env.APP_RELEASE_TAG }}
-          name: Smart Salary App Source ${{ env.APP_RELEASE_TAG }}
-          files: Smart-Salary-Source.zip
-          fail_on_unmatched_files: true
-
       - name: Publish APK to public download repository
         uses: softprops/action-gh-release@v2
         with:
@@ -349,7 +336,10 @@ jobs:
           PUSH_CRON_SECRET: ${{ secrets.PUSH_CRON_SECRET }}
           RELEASE_TAG: ${{ env.APP_RELEASE_TAG }}
         run: |
-          test -n "$PUSH_CRON_SECRET" || { echo 'PUSH_CRON_SECRET missing; APK was published but update notification was not sent.'; exit 1; }
+          if [ -z "$PUSH_CRON_SECRET" ]; then
+            echo "::warning::PUSH_CRON_SECRET is not configured; APK will still be published, but update notification is skipped."
+            exit 0
+          fi
           curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors -X POST "$API_BASE_URL/api/push/dispatch/update" -H "x-push-secret: $PUSH_CRON_SECRET" -H 'Content-Type: application/json' -d "{\"release\":\"$RELEASE_TAG\"}"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
