@@ -1,0 +1,365 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+
+concurrency:
+  group: smart-salary-android-release
+  cancel-in-progress: false
+
+jobs:
+  build-release-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout canonical private source (main only)
+        uses: actions/checkout@v5
+        with:
+          repository: ronykhan0914/smart-salary-app
+          ref: main
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - name: Check backend JavaScript syntax
+        run: node --check server.js
+
+      - name: Advisory live API and notification check
+        continue-on-error: true
+        run: |
+          echo "Checking live API; temporary hosting rate limits must not block an Android APK build."
+          curl --fail --silent --show-error --retry 2 --retry-delay 5 https://smart-salary-app.onrender.com/api/health || echo "::warning::API health check unavailable; continuing APK build."
+          curl --fail --silent --show-error --retry 1 --retry-delay 3 https://smart-salary-app.onrender.com/api/push/public-key || echo "::warning::Push public-key endpoint unavailable; continuing APK build."
+          NATIVE_STATUS="$(curl --fail --silent --show-error --retry 1 --retry-delay 3 https://smart-salary-app.onrender.com/api/push/native-status || true)"
+          if [ -n "$NATIVE_STATUS" ]; then
+            echo "Android FCM status: $NATIVE_STATUS"
+          else
+            echo "::warning::Native push status endpoint unavailable; continuing APK build."
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: android-wrapper/package.json
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | head -n 1)"
+          test -n "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Install wrapper dependencies
+        working-directory: android-wrapper
+        run: npm install
+
+      - name: Read canonical app version and calculate next safe build number
+        id: app-version
+        env:
+          SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(cat VERSION | tr -d '[:space:]')"
+          if ! [[ "$BASE_VERSION" =~ ^([0-9]+)[.]([0-9]+)([.][0-9]+)?$ ]]; then
+            echo "Invalid base app version: $BASE_VERSION"
+            exit 1
+          fi
+          # Read the latest private-source workflow run, then add this public
+          # workflow's own run number. This keeps versionCode increasing.
+          PRIVATE_RUNS="$(curl --fail --silent --show-error \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $SOURCE_REPO_TOKEN" \
+            "https://api.github.com/repos/ronykhan0914/smart-salary-app/actions/workflows/build-android-apk.yml/runs?per_page=1")"
+          LATEST_PRIVATE_RUN="$(printf '%s' "$PRIVATE_RUNS" | jq -r '.workflow_runs[0].run_number // empty')"
+          if ! [[ "$LATEST_PRIVATE_RUN" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not read the latest private source build number."
+            exit 1
+          fi
+          BUILD_NUMBER=$((LATEST_PRIVATE_RUN + GITHUB_RUN_NUMBER))
+          BASE_MAJOR="${BASH_REMATCH[1]}"
+          BASE_MINOR="${BASH_REMATCH[2]}"
+          APP_VERSION="${BASE_MAJOR}.${BASE_MINOR}.${BUILD_NUMBER}"
+          APP_RELEASE_TAG="v${APP_VERSION}-build${BUILD_NUMBER}"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "APP_RELEASE_TAG=$APP_RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Building canonical main as $APP_VERSION (versionCode $((BUILD_NUMBER + 1)))"
+      - name: Stamp visible app version into frontend files
+        run: |
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          version=os.environ['APP_VERSION']
+          release_tag=os.environ['APP_RELEASE_TAG']
+          for name in ['index.html','admin.html','daily.html']:
+              p=Path(name)
+              if not p.exists(): continue
+              s=p.read_text(encoding='utf-8')
+              if name == 'index.html':
+                  required=['<meta name="app-version"', 'id="splashVersion"', 'id="appVersionCorner"', "document.querySelector('meta[name=\"app-version\"]')"]
+                  missing=[item for item in required if item not in s]
+                  if missing: raise SystemExit('Permanent version display wiring missing from index.html: '+', '.join(missing))
+              s=re.sub(r"""(<meta\s+name="app-version"\s+content=")[^"]*(")""", lambda m: m.group(1)+version+m.group(2), s, flags=re.I)
+              s=re.sub(r"""(<meta\s+name="app-release-tag"\s+content=")[^"]*(")""", lambda m: m.group(1)+release_tag+m.group(2), s, flags=re.I)
+              s=re.sub(r"""(<title>[^<]*?)(?:\s*[0-9]+\.[0-9]+(?:\.[0-9]+)?)(</title>)""", lambda m: m.group(1)+' '+version+m.group(2), s, flags=re.I)
+              s=re.sub(r"""(?<=ভার্সন )1\.0\.[0-9]+""",version,s)
+              p.write_text(s,encoding='utf-8')
+          print(f'Visible frontend version/release tag stamped: {version} / {release_tag}')
+          PY
+
+      - name: Bundle app frontend into local Android assets
+        working-directory: android-wrapper
+        run: node build-local-web.mjs
+
+      - name: Validate inline JavaScript in app pages
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          pages=['index.html','admin.html','daily.html']
+          out=Path('/tmp/inline-js-check');out.mkdir(exist_ok=True)
+          count=0
+          for page in pages:
+              html=Path(page).read_text(encoding='utf-8')
+              for i,code in enumerate(re.findall(r'<script\b[^>]*>(.*?)</script>',html,re.I|re.S),1):
+                  if not code.strip(): continue
+                  target=out/f'{page.replace("/", "_")}-{i}.js'
+                  target.write_text(code,encoding='utf-8')
+                  count+=1
+          print(f'Extracted {count} inline script blocks for syntax validation.')
+          PY
+          find /tmp/inline-js-check -name '*.js' -print0 | xargs -0 -n1 node --check
+      - name: Add Android platform
+        working-directory: android-wrapper
+        run: npx cap add android
+
+      - name: Add native Downloads backup bridge and notification permission
+        working-directory: android-wrapper
+        run: node setup-native-plugins.mjs
+
+      - name: Configure Firebase Android client for FCM
+        working-directory: android-wrapper/android
+        run: |
+          mkdir -p app
+          cat > app/google-services.json <<'JSON'
+          {
+            "project_info": {
+              "project_number": "59896358243",
+              "project_id": "smart-salary-app-3ae61"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:59896358243:android:a4fa731acb5f5e43961f56",
+                  "android_client_info": {
+                    "package_name": "com.ronykhan.smart.salary"
+                  }
+                },
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyAd1vQMpGYNmQvOmhhPvJbI4ML5jrZG9Ds"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          JSON
+          test -s app/google-services.json
+          echo "Firebase Android client config generated."
+
+      - name: Download app icon source and create splash canvas
+        working-directory: android-wrapper
+        run: |
+          mkdir -p assets
+          cp ../Ronykhan_Salaryapp_launcher_1.png /tmp/app-icon-source.png
+          python -m pip install --quiet pillow
+          python - <<'PY'
+          from PIL import Image, ImageOps
+          src = Image.open('/tmp/app-icon-source.png').convert('RGBA')
+          icon = ImageOps.contain(src, (1024, 1024))
+          canvas = Image.new('RGBA', (1024, 1024), (5, 5, 7, 255))
+          canvas.alpha_composite(icon, ((1024-icon.width)//2, (1024-icon.height)//2))
+          canvas.convert('RGB').save('assets/icon.png')
+          Image.new('RGB', (2732, 2732), (5, 5, 7)).save('assets/splash.png')
+          PY
+
+      - name: Generate Android icons and splash assets
+        working-directory: android-wrapper
+        run: npx capacitor-assets generate --android
+
+      - name: Sync Android platform
+        working-directory: android-wrapper
+        run: npx cap sync android
+
+      - name: Configure release signing and app Gradle file
+        working-directory: android-wrapper/android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUILD_NUMBER: ${{ steps.app-version.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Release signing secrets are missing."
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/smart-salary-release.keystore
+          test -s app/smart-salary-release.keystore
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          version_code=int(os.environ['BUILD_NUMBER'])+1
+          version_name=os.environ['APP_VERSION'].strip()
+          if not re.fullmatch(r'[0-9]+[.][0-9]+(?:[.][0-9]+)?', version_name): raise SystemExit('VERSION file is invalid')
+          gradle=f"""apply plugin: 'com.android.application'
+
+          android {{
+              namespace = "com.ronykhan.smart.salary"
+              compileSdk = rootProject.ext.compileSdkVersion
+
+              signingConfigs {{
+                  stableRelease {{
+                      storeFile file('smart-salary-release.keystore')
+                      storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                      keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                      keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+                  }}
+              }}
+
+              defaultConfig {{
+                  applicationId "com.ronykhan.smart.salary"
+                  minSdkVersion rootProject.ext.minSdkVersion
+                  targetSdkVersion rootProject.ext.targetSdkVersion
+                  versionCode {version_code}
+                  versionName "{version_name}"
+                  testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+                  aaptOptions {{
+                      ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+                  }}
+              }}
+
+              buildTypes {{
+                  release {{
+                      signingConfig signingConfigs.stableRelease
+                      minifyEnabled false
+                      proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+                  }}
+              }}
+          }}
+
+          repositories {{
+              flatDir {{
+                  dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+              }}
+          }}
+
+          dependencies {{
+              implementation fileTree(include: ['*.jar'], dir: 'libs')
+              implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+              implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+              implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+              implementation project(':capacitor-android')
+              testImplementation "junit:junit:$junitVersion"
+              androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+              androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+              implementation project(':capacitor-cordova-android-plugins')
+          }}
+
+          apply from: 'capacitor.build.gradle'
+
+          try {{
+              def servicesJSON = file('google-services.json')
+              if (servicesJSON.text) {{
+                  apply plugin: 'com.google.gms.google-services'
+              }}
+          }} catch(Exception e) {{
+              logger.info("google-services.json not found; Google services plugin not applied")
+          }}
+          """
+          Path('app/build.gradle').write_text(gradle)
+          print(f'Generated clean Android Gradle config for release {version_name} (code {version_code}).')
+          PY
+
+      - name: Build and verify signed Release APK
+        working-directory: android-wrapper/android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
+          APK=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          SIGNER_OUTPUT="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK")"
+          printf '%s\n' "$SIGNER_OUTPUT"
+          SIGNER_SHA256="$(printf '%s\n' "$SIGNER_OUTPUT" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {gsub(":", "", $2); print tolower($2); exit}')"
+          EXPECTED_SIGNER_SHA256="2d312373b38393e8c9309ed328084f1a4a9bac662da2c1566d7f3f73f660e91b"
+          if [ "$SIGNER_SHA256" != "$EXPECTED_SIGNER_SHA256" ]; then
+            echo "::error::Refusing to publish APK: signer does not match the previously installed Smart Salary release signing identity (build #180/#566). Expected $EXPECTED_SIGNER_SHA256; got ${SIGNER_SHA256:-missing}. Recover the original signing keystore before releasing."
+            exit 1
+          fi
+          echo "Verified upgrade-compatible signing certificate: $SIGNER_SHA256"
+          cp "$APK" ../../Smart-Salary.apk
+
+      - name: Create private source handover ZIP
+        run: git archive --format=zip --output=Smart-Salary-Source.zip HEAD
+
+      - name: Publish source ZIP to the private canonical repository
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ronykhan0914/smart-salary-app
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          tag_name: ${{ env.APP_RELEASE_TAG }}
+          name: Smart Salary App Source ${{ env.APP_RELEASE_TAG }}
+          files: Smart-Salary-Source.zip
+          fail_on_unmatched_files: true
+
+      - name: Publish APK to public download repository
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ronykhan0914/smart-salary-app-download
+          token: ${{ github.token }}
+          tag_name: ${{ env.APP_RELEASE_TAG }}
+          name: Smart Salary App ${{ env.APP_RELEASE_TAG }}
+          make_latest: true
+          files: Smart-Salary.apk
+          fail_on_unmatched_files: true
+
+      - name: Notify existing app users about the new APK
+        env:
+          API_BASE_URL: https://smart-salary-app.onrender.com
+          PUSH_CRON_SECRET: ${{ secrets.PUSH_CRON_SECRET }}
+          RELEASE_TAG: ${{ env.APP_RELEASE_TAG }}
+        run: |
+          test -n "$PUSH_CRON_SECRET" || { echo 'PUSH_CRON_SECRET missing; APK was published but update notification was not sent.'; exit 1; }
+          curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors -X POST "$API_BASE_URL/api/push/dispatch/update" -H "x-push-secret: $PUSH_CRON_SECRET" -H 'Content-Type: application/json' -d "{\"release\":\"$RELEASE_TAG\"}"
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Smart-Salary-Android-release-APK
+          path: |
+            Smart-Salary.apk
+          if-no-files-found: error
+          retention-days: 14
+
+# Re-trigger release build after refreshed signing secret.
+
+# Release build re-triggered after app version and payslip fixes.
+# Rebuild requested to include the latest main-branch salary and calendar fixes.
